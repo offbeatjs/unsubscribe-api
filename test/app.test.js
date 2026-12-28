@@ -4,6 +4,7 @@ const { after, before, test } = require("node:test");
 const { once } = require("node:events");
 const { createApp } = require("../src/app");
 
+const API_KEY = "test-api-key-012345678901234567890123456789";
 const records = new Map();
 const db = {
   async query(sql, values) {
@@ -15,6 +16,19 @@ const db = {
       const id = crypto.randomUUID();
       records.set(values[0], { id, user: values[1], consent: true });
       return { rows: [{ id }], rowCount: 1 };
+    }
+
+    if (sql.includes("user_data ->>")) {
+      const key = values[0];
+      const requestedValues = values.slice(1).map((filter) => JSON.parse(filter)[key]);
+      const rows = [...records.values()]
+        .filter((record) => requestedValues.includes(record.user[key]))
+        .map((record) => ({
+          id: record.id,
+          value: record.user[key],
+          consent: record.consent,
+        }));
+      return { rows, rowCount: rows.length };
     }
 
     if (sql.includes("SELECT id, consent")) {
@@ -42,7 +56,7 @@ let server;
 let baseUrl;
 
 before(async () => {
-  server = createApp({ db, apiKey: "test-api-key-012345678901234567890123456789" }).listen(0, "127.0.0.1");
+  server = createApp({ db, apiKey: API_KEY }).listen(0, "127.0.0.1");
   await once(server, "listening");
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -67,7 +81,7 @@ test("creation requires the API key and stores dynamic user data", async () => {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-api-key": "test-api-key-012345678901234567890123456789",
+      "x-api-key": API_KEY,
     },
     body: JSON.stringify({ user }),
   });
@@ -86,7 +100,7 @@ test("unsubscribe and resubscribe links update consent", async () => {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-api-key": "test-api-key-012345678901234567890123456789",
+      "x-api-key": API_KEY,
     },
     body: JSON.stringify({ user: { email: "person@example.com" } }),
   });
@@ -106,6 +120,15 @@ test("unsubscribe and resubscribe links update consent", async () => {
   assert.equal(unsubscribeConfirmed.status, 200);
   assert.match(await unsubscribeConfirmed.text(), /You're unsubscribed/);
   assert.equal(records.get(hash).consent, false);
+
+  const jsonStatus = await fetch(`${baseUrl}${unsubscribeUrl}?format=json`);
+  assert.match(jsonStatus.headers.get("content-type"), /application\/json/);
+  assert.deepEqual(await jsonStatus.json(), {
+    state: "unchanged",
+    id: records.get(hash).id,
+    consent: false,
+    requestedConsent: false,
+  });
 
   const resubscribe = await fetch(`${baseUrl}/api/s/${slug}`);
   assert.equal(resubscribe.status, 200);
@@ -139,4 +162,73 @@ test("health check verifies database connectivity", async () => {
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { status: "ok" });
   assert.equal(response.headers.get("cache-control"), "no-store");
+});
+
+test("state lookup supports one and multiple string values", async () => {
+  const created = [];
+  for (const email of ["lookup-a@example.com", "lookup-a@example.com", "lookup-b@example.com"]) {
+    const response = await fetch(`${baseUrl}/api/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": API_KEY },
+      body: JSON.stringify({ user: { email } }),
+    });
+    created.push(await response.json());
+  }
+
+  const unauthorized = await fetch(
+    `${baseUrl}/api/state?key=email&value=lookup-a%40example.com`,
+  );
+  assert.equal(unauthorized.status, 401);
+
+  const headers = { "x-api-key": API_KEY };
+  const single = await fetch(
+    `${baseUrl}/api/state?key=email&value=lookup-a%40example.com`,
+    { headers },
+  );
+  assert.equal(single.status, 200);
+  const singleBody = await single.json();
+  assert.equal(singleBody.records.length, 2);
+  assert.ok(singleBody.records.every((record) => record.consent === true));
+
+  const batchUrl = new URL("/api/states", baseUrl);
+  batchUrl.searchParams.append("key", "email");
+  batchUrl.searchParams.append("value", "lookup-a@example.com");
+  batchUrl.searchParams.append("value", "lookup-b@example.com");
+  const batch = await fetch(batchUrl, { headers });
+  assert.equal(batch.status, 200);
+  const batchBody = await batch.json();
+  assert.deepEqual(batchBody.results.map((result) => result.records.length), [2, 1]);
+
+  await fetch(`${baseUrl}${created[0].unsubscribeUrl}`, { method: "POST" });
+  const updated = await fetch(
+    `${baseUrl}/api/state?key=email&value=lookup-a%40example.com`,
+    { headers },
+  );
+  const updatedBody = await updated.json();
+  assert.ok(updatedBody.records.some((record) => record.consent === false));
+});
+
+test("state lookup validates batch size and is rate limited", async () => {
+  const tooManyValues = new URL("/api/states", baseUrl);
+  tooManyValues.searchParams.append("key", "email");
+  for (let index = 0; index < 26; index += 1) {
+    tooManyValues.searchParams.append("value", `user-${index}@example.com`);
+  }
+  const invalidBatch = await fetch(tooManyValues, {
+    headers: { "x-api-key": API_KEY },
+  });
+  assert.equal(invalidBatch.status, 400);
+
+  const requests = await Promise.all(
+    Array.from({ length: 70 }, () => fetch(
+      `${baseUrl}/api/state?key=email&value=rate-test%40example.com`,
+      { headers: { "x-api-key": API_KEY } },
+    ).then(async (response) => {
+      const body = await response.json();
+      return { status: response.status, body };
+    })),
+  );
+  const throttled = requests.find((response) => response.status === 429);
+  assert.ok(throttled);
+  assert.match(throttled.body.error, /Too many requests/);
 });

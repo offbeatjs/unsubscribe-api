@@ -36,6 +36,57 @@ Returns `201 Created` with a randomly generated ID and relative unsubscribe link
 }
 ```
 
+### JSON responses for consent links
+
+The consent pages return HTML by default. To receive JSON instead, request the link with `?format=json` or send the `Accept: application/json` header. A `GET` reports whether confirmation is required without changing consent; a `POST` returns the updated state.
+
+For example, `GET /api/u/:slug?format=json` can return:
+
+```json
+{
+  "state": "confirmation_required",
+  "id": "0bdac786-c77c-4c3a-a34b-32b92a84b685",
+  "consent": true,
+  "requestedConsent": false
+}
+```
+
+### `GET /api/state`
+
+Look up every record whose top-level `user` field exactly matches one string value:
+
+```text
+GET /api/state?key=email&value=person%40example.com
+x-api-key: <your API key>
+```
+
+Returns JSON with the matching record IDs and consent states:
+
+```json
+{
+  "key": "email",
+  "value": "person@example.com",
+  "records": [
+    { "id": "0bdac786-c77c-4c3a-a34b-32b92a84b685", "consent": true }
+  ]
+}
+```
+
+An empty `records` array means no matching record was found.
+
+### `GET /api/states`
+
+Look up multiple values for the same top-level `user` field by repeating `value`:
+
+```text
+GET /api/states?key=email&value=one%40example.com&value=two%40example.com
+x-api-key: <your API key>
+```
+
+Returns one result per distinct requested value, each containing all matching IDs and consent states. Both lookup endpoints require `x-api-key`, support exact string-valued fields, and are limited to 25 values per batch.
+
+Requests using the API key are limited to 60 per minute; consent-link requests are limited to 60 per minute per slug. Limits use in-memory storage, so they reset on restart and apply separately to each app instance. If you scale to multiple instances, configure a shared rate-limit store. Lookup values are in the URL, so avoid putting sensitive values there when possible; proxies may log request URLs.
+
 ### `GET /api/u/:slug`
 
 Displays an unsubscribe confirmation page. The GET request does not change consent, which avoids email security scanners unsubscribing recipients automatically.

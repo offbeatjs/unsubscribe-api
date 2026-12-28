@@ -1,5 +1,8 @@
 const crypto = require("node:crypto");
 const express = require("express");
+const { rateLimit } = require("express-rate-limit");
+
+const MAX_LOOKUP_VALUES = 25;
 
 function hashSlug(slug) {
   return crypto.createHash("sha256").update(slug).digest("hex");
@@ -69,6 +72,66 @@ function renderNotFoundPage() {
   return renderPage("Link not found", "This consent link is invalid or has expired.");
 }
 
+function wantsJson(req) {
+  if (req.query.format === "json") {
+    return true;
+  }
+  if (req.query.format === "html") {
+    return false;
+  }
+  return Boolean(req.accepts("json") && !req.accepts("html"));
+}
+
+function renderLinkResponse(req, res, statusCode, body, html) {
+  if (wantsJson(req)) {
+    return res.status(statusCode).json(body);
+  }
+  return res.status(statusCode).type("html").send(html);
+}
+
+function parseLookupQuery(req, allowMultiple) {
+  if (req.originalUrl.length > 8192) {
+    return { error: "Request URL is too long" };
+  }
+
+  const { key, value } = req.query;
+  if (typeof key !== "string" || key.length === 0 || key.length > 128) {
+    return { error: "key must be a non-empty string of at most 128 characters" };
+  }
+
+  const values = allowMultiple
+    ? typeof value === "string" ? [value] : value
+    : [value];
+  if (
+    !Array.isArray(values) ||
+    values.length === 0 ||
+    values.length > MAX_LOOKUP_VALUES ||
+    values.some((entry) => typeof entry !== "string" || entry.length === 0 || entry.length > 512)
+  ) {
+    return {
+      error: allowMultiple
+        ? `Provide 1 to ${MAX_LOOKUP_VALUES} non-empty value parameters, each at most 512 characters`
+        : "value must be a non-empty string of at most 512 characters",
+    };
+  }
+
+  return { key, values: [...new Set(values)] };
+}
+
+function requireApiKey(apiKey) {
+  return (req, res, next) => {
+    const providedKey = req.get("x-api-key");
+    const expected = Buffer.from(apiKey);
+    const provided = Buffer.from(providedKey || "");
+
+    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    next();
+  };
+}
+
 function createApp({ db, apiKey }) {
   if (!db || typeof db.query !== "function") {
     throw new TypeError("A database client with a query method is required");
@@ -78,6 +141,28 @@ function createApp({ db, apiKey }) {
   }
 
   const app = express();
+  const apiKeyAuth = requireApiKey(apiKey);
+  const apiRateLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    keyGenerator: (req) => crypto.createHash("sha256").update(req.get("x-api-key")).digest("hex"),
+    handler: (req, res, next, options) => {
+      res.status(options.statusCode).json({ error: "Too many requests; try again later." });
+    },
+  });
+  const consentLinkRateLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    keyGenerator: (req) => hashSlug(req.params.slug),
+    handler: (req, res, next, options) => {
+      res.status(options.statusCode).json({ error: "Too many requests; try again later." });
+    },
+  });
+
   app.disable("x-powered-by");
   app.use((req, res, next) => {
     res.set({
@@ -101,17 +186,7 @@ function createApp({ db, apiKey }) {
     }
   });
 
-  app.post("/api/create", (req, res, next) => {
-    const providedKey = req.get("x-api-key");
-    const expected = Buffer.from(apiKey);
-    const provided = Buffer.from(providedKey || "");
-
-    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-
-    next();
-  }, async (req, res) => {
+  app.post("/api/create", apiKeyAuth, apiRateLimit, async (req, res) => {
     const user = req.body?.user;
     if (user === null || typeof user !== "object" || Array.isArray(user)) {
       return res.status(400).json({ error: "user must be a JSON object" });
@@ -132,9 +207,66 @@ function createApp({ db, apiKey }) {
     });
   });
 
-  app.get(["/api/u/:slug", "/api/s/:slug"], async (req, res) => {
+  async function lookupStates(key, values) {
+    const filters = values.map((value) => JSON.stringify({ [key]: value }));
+    const conditions = filters.map((_, index) => `user_data @> $${index + 2}::jsonb`).join(" OR ");
+    const result = await db.query(
+      `SELECT id, user_data ->> $1::text AS value, consent
+       FROM unsubscribe_links
+       WHERE ${conditions}
+       ORDER BY id`,
+      [key, ...filters],
+    );
+
+    const recordsByValue = new Map(values.map((value) => [value, []]));
+    for (const row of result.rows) {
+      recordsByValue.get(row.value)?.push({ id: row.id, consent: row.consent });
+    }
+
+    return recordsByValue;
+  }
+
+  app.get("/api/state", apiKeyAuth, apiRateLimit, async (req, res) => {
+    const parsed = parseLookupQuery(req, false);
+    if (parsed.error) {
+      return res.status(parsed.error === "Request URL is too long" ? 414 : 400)
+        .json({ error: parsed.error });
+    }
+
+    const recordsByValue = await lookupStates(parsed.key, parsed.values);
+    return res.json({
+      key: parsed.key,
+      value: parsed.values[0],
+      records: recordsByValue.get(parsed.values[0]),
+    });
+  });
+
+  app.get("/api/states", apiKeyAuth, apiRateLimit, async (req, res) => {
+    const parsed = parseLookupQuery(req, true);
+    if (parsed.error) {
+      return res.status(parsed.error === "Request URL is too long" ? 414 : 400)
+        .json({ error: parsed.error });
+    }
+
+    const recordsByValue = await lookupStates(parsed.key, parsed.values);
+    return res.json({
+      key: parsed.key,
+      results: parsed.values.map((value) => ({
+        value,
+        records: recordsByValue.get(value),
+      })),
+    });
+  });
+
+  app.get(["/api/u/:slug", "/api/s/:slug"], consentLinkRateLimit, async (req, res) => {
     if (!isValidSlug(req.params.slug)) {
-      return res.status(404).type("html").send(renderNotFoundPage());
+      return renderLinkResponse(
+        req,
+        res,
+        404,
+        { error: "Link not found" },
+        renderNotFoundPage(),
+      );
     }
 
     const consent = req.path.startsWith("/api/s/");
@@ -146,19 +278,53 @@ function createApp({ db, apiKey }) {
     );
 
     if (result.rowCount === 0) {
-      return res.status(404).type("html").send(renderNotFoundPage());
+      return renderLinkResponse(
+        req,
+        res,
+        404,
+        { error: "Link not found" },
+        renderNotFoundPage(),
+      );
     }
 
     if (result.rows[0].consent === consent) {
-      return res.type("html").send(renderConsentPage(consent, req.params.slug));
+      return renderLinkResponse(
+        req,
+        res,
+        200,
+        {
+          state: "unchanged",
+          id: result.rows[0].id,
+          consent,
+          requestedConsent: consent,
+        },
+        renderConsentPage(consent, req.params.slug),
+      );
     }
 
-    return res.type("html").send(renderConfirmationPage(consent, req.params.slug));
+    return renderLinkResponse(
+      req,
+      res,
+      200,
+      {
+        state: "confirmation_required",
+        id: result.rows[0].id,
+        consent: result.rows[0].consent,
+        requestedConsent: consent,
+      },
+      renderConfirmationPage(consent, req.params.slug),
+    );
   });
 
-  app.post(["/api/u/:slug", "/api/s/:slug"], async (req, res) => {
+  app.post(["/api/u/:slug", "/api/s/:slug"], consentLinkRateLimit, async (req, res) => {
     if (!isValidSlug(req.params.slug)) {
-      return res.status(404).type("html").send(renderNotFoundPage());
+      return renderLinkResponse(
+        req,
+        res,
+        404,
+        { error: "Link not found" },
+        renderNotFoundPage(),
+      );
     }
 
     const consent = req.path.startsWith("/api/s/");
@@ -171,10 +337,27 @@ function createApp({ db, apiKey }) {
     );
 
     if (result.rowCount === 0) {
-      return res.status(404).type("html").send(renderNotFoundPage());
+      return renderLinkResponse(
+        req,
+        res,
+        404,
+        { error: "Link not found" },
+        renderNotFoundPage(),
+      );
     }
 
-    return res.type("html").send(renderConsentPage(result.rows[0].consent, req.params.slug));
+    return renderLinkResponse(
+      req,
+      res,
+      200,
+      {
+        state: "updated",
+        id: result.rows[0].id,
+        consent: result.rows[0].consent,
+        requestedConsent: consent,
+      },
+      renderConsentPage(result.rows[0].consent, req.params.slug),
+    );
   });
 
   app.use((error, req, res, next) => {

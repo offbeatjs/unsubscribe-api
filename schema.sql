@@ -6,3 +6,6 @@ CREATE TABLE IF NOT EXISTS unsubscribe_links (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE INDEX IF NOT EXISTS unsubscribe_links_user_data_gin_idx
+  ON unsubscribe_links USING GIN (user_data jsonb_path_ops);
