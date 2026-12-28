@@ -3,13 +3,18 @@ const express = require("express");
 const { rateLimit } = require("express-rate-limit");
 
 const MAX_LOOKUP_VALUES = 25;
+const DEFAULT_SLUG_SIZE = 43;
+const MIN_SLUG_SIZE = 3;
+const MAX_SLUG_SIZE = 128;
 
 function hashSlug(slug) {
   return crypto.createHash("sha256").update(slug).digest("hex");
 }
 
 function isValidSlug(slug) {
-  return /^[A-Za-z0-9_-]{43}$/.test(slug);
+  return slug.length >= MIN_SLUG_SIZE &&
+    slug.length <= MAX_SLUG_SIZE &&
+    /^[A-Za-z0-9_-]+$/.test(slug);
 }
 
 function renderPage(title, message, actions = "") {
@@ -192,17 +197,40 @@ function createApp({ db, apiKey }) {
       return res.status(400).json({ error: "user must be a JSON object" });
     }
 
-    const slug = crypto.randomBytes(32).toString("base64url");
-    const result = await db.query(
-      `INSERT INTO unsubscribe_links (slug_hash, user_data)
-       VALUES ($1, $2)
-       RETURNING id`,
-      [hashSlug(slug), user],
-    );
+    const slugSize = Object.hasOwn(req.body, "size") ? req.body.size : DEFAULT_SLUG_SIZE;
+    if (
+      !Number.isInteger(slugSize) ||
+      slugSize < MIN_SLUG_SIZE ||
+      slugSize > MAX_SLUG_SIZE
+    ) {
+      return res.status(400).json({
+        error: `size must be an integer between ${MIN_SLUG_SIZE} and ${MAX_SLUG_SIZE}`,
+      });
+    }
+
+    let slug;
+    let result;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      slug = crypto.randomBytes(slugSize).toString("base64url").slice(0, slugSize);
+      try {
+        result = await db.query(
+          `INSERT INTO unsubscribe_links (slug_hash, user_data)
+           VALUES ($1, $2)
+           RETURNING id`,
+          [hashSlug(slug), user],
+        );
+        break;
+      } catch (error) {
+        if (error.code !== "23505" || attempt === 4) {
+          throw error;
+        }
+      }
+    }
 
     return res.status(201).json({
       id: result.rows[0].id,
       unsubscribeUrl: `/api/u/${slug}`,
+      slugSize,
       consent: true,
     });
   });

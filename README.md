@@ -19,6 +19,7 @@ Requires the `x-api-key` header. Send a JSON object with dynamic user data:
 
 ```json
 {
+  "size": 43,
   "user": {
     "email": "person@example.com",
     "list": "product-updates"
@@ -26,12 +27,15 @@ Requires the `x-api-key` header. Send a JSON object with dynamic user data:
 }
 ```
 
-Returns `201 Created` with a randomly generated ID and relative unsubscribe link:
+`size` is optional and defaults to `43`. It sets the exact slug length and must be an integer from `3` to `128`. For example, `"size": 12` generates a 12-character slug. Slugs of only a few characters are easy to guess and collide more often; use the default or a longer size for real links.
+
+Returns `201 Created` with a randomly generated ID, the slug size, and relative unsubscribe link:
 
 ```json
 {
   "id": "0bdac786-c77c-4c3a-a34b-32b92a84b685",
-  "unsubscribeUrl": "/api/u/random-token",
+  "unsubscribeUrl": "/api/u/randomly-generated-token",
+  "slugSize": 43,
   "consent": true
 }
 ```

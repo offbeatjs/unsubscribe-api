@@ -89,10 +89,42 @@ test("creation requires the API key and stores dynamic user data", async () => {
 
   assert.equal(response.status, 201);
   assert.match(payload.unsubscribeUrl, /^\/api\/u\/[A-Za-z0-9_-]{43}$/);
+  assert.equal(payload.slugSize, 43);
   assert.equal(payload.consent, true);
 
   const hash = crypto.createHash("sha256").update(payload.unsubscribeUrl.split("/").at(-1)).digest("hex");
   assert.deepEqual(records.get(hash).user, user);
+});
+
+test("creation accepts configured slug sizes and rejects out-of-range values", async () => {
+  const headers = {
+    "content-type": "application/json",
+    "x-api-key": API_KEY,
+  };
+  const response = await fetch(`${baseUrl}/api/create`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ user: { email: "short-slug@example.com" }, size: 3 }),
+  });
+  const payload = await response.json();
+  const slug = payload.unsubscribeUrl.split("/").at(-1);
+
+  assert.equal(response.status, 201);
+  assert.equal(payload.slugSize, 3);
+  assert.match(slug, /^[A-Za-z0-9_-]{3}$/);
+
+  const link = await fetch(`${baseUrl}${payload.unsubscribeUrl}`);
+  assert.equal(link.status, 200);
+  assert.match(await link.text(), /Unsubscribe\?/);
+
+  for (const size of [2, 129, 3.5, "12", null]) {
+    const invalid = await fetch(`${baseUrl}/api/create`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ user: { email: "invalid-size@example.com" }, size }),
+    });
+    assert.equal(invalid.status, 400, `size=${JSON.stringify(size)} should fail`);
+  }
 });
 
 test("unsubscribe and resubscribe links update consent", async () => {
