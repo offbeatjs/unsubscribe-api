@@ -1,0 +1,20 @@
+{
+  "name": "unsubscribe-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small Express API for managing unsubscribe consent links.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test",
+    "db:migrate": "node scripts/migrate.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "dotenv": "^16.6.1",
+    "express": "^5.1.0",
+    "pg": "^8.16.3"
+  }
+}

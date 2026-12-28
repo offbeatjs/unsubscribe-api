@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: unsubscribe-api
+    runtime: node
+    plan: free
+    healthCheckPath: /api/health
+    buildCommand: npm ci
+    startCommand: npm run db:migrate && npm start
+    envVars:
+      - key: DB_URL
+        fromDatabase:
+          name: unsubscribe-api-db
+          property: connectionString
+      - key: API_KEY
+        generateValue: true
+
+databases:
+  - name: unsubscribe-api-db
+    databaseName: unsubscribe_api
+    user: unsubscribe_api
+    plan: free
